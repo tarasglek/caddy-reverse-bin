@@ -13,7 +13,7 @@ Principle: brutally minimal, robust Go, maximally compatible with off-the-shelf 
 |---|---|
 | ask | Stop the idle timer. On a retry, if the connect is refused or the socket is gone (not merely slow), stop the app. If stopped, start. Reply with the address or the error. |
 | refs drop to 0 | Start the idle timer. |
-| idle timer | If running and unheld, stop. |
+| idle timer | If running and unheld, ask the app `GET /.reverse-bin/idle` (2s, the starting request's Host): on 409 log and restart the timer; otherwise stop, unless a request took a hold meanwhile. Never asked on shutdown, reload, a failed start or a retry. |
 | app exited | Stopped. |
 | module context done | Stop the app and return. |
 | after every event | If stopped and unheld, retire: leave the map and return. |

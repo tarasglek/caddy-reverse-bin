@@ -31,6 +31,8 @@ const (
 	killWait            = time.Second // SIGKILL to giving up
 	probeInterval       = 100 * time.Millisecond
 	probeTimeout        = 5 * time.Second // a first response can be slow
+	idlePath            = "/.reverse-bin/idle"
+	busyTimeout         = 2 * time.Second // an app that cannot answer is not busy
 	maxConcurrentStarts = 8               // bounds forks when many new hosts arrive at once
 )
 
