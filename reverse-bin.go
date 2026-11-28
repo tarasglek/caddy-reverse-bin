@@ -101,8 +101,15 @@ func (s *supervisor) run() {
 			}
 		case <-idle.C:
 			if app != nil && c.unheld(s, false) {
-				app.stop()
-				app = nil
+				// The app may veto with 409; a request during the question
+				// holds it instead.
+				if app.busy(c.ctx) {
+					app.logger.Info("app busy: idle stop deferred")
+					idle.Reset(idleTimeout)
+				} else if c.unheld(s, false) {
+					app.stop()
+					app = nil
+				}
 			}
 		case <-exited:
 			app = nil
@@ -227,6 +234,7 @@ func (s *supervisor) start(host string) (*app, error) {
 	if app, err = c.launch(spec, release); err != nil {
 		return nil, err
 	}
+	app.host = host
 	if err := app.waitReady(ctx, host); err != nil {
 		app.stop()
 		return nil, err // app != nil: the claim stays until the group is gone
@@ -332,6 +340,7 @@ type app struct {
 	pid    int
 	exited chan struct{} // closed once the whole process group is gone
 	logger *zap.Logger
+	host   string // Host of the request that started it, for busy
 }
 
 // launch starts the app in its own process group with exactly spec.Envs.
@@ -417,12 +426,7 @@ func (a *app) stop() {
 
 // waitReady probes until the app is ready, exits, or ctx ends.
 func (a *app) waitReady(ctx context.Context, host string) error {
-	client := &http.Client{
-		Timeout: probeTimeout,
-		Transport: &http.Transport{DisableKeepAlives: true,
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return a.spec.connect(ctx) }},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	client := a.client(probeTimeout)
 	var last error // newest probe failure not caused by ctx ending
 	for {
 		err := a.probe(ctx, client, host)
@@ -444,6 +448,33 @@ func (a *app) waitReady(ctx context.Context, host string) error {
 		case <-time.After(probeInterval):
 		}
 	}
+}
+
+// client is an HTTP client to the app's address: no keep-alives, no redirects.
+func (a *app) client(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return a.spec.connect(ctx) }},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+// busy asks the app, at idle expiry, whether to stay up: GET idlePath with
+// the starting request's Host. Only 409 means busy; any other status, an
+// error or no answer within busyTimeout means idle.
+func (a *app) busy(ctx context.Context) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://reverse-bin"+idlePath, nil)
+	if err != nil {
+		return false
+	}
+	req.Host = a.host
+	resp, err := a.client(busyTimeout).Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusConflict
 }
 
 // probe connects; with health_path it sends health_method (default HEAD) with

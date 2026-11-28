@@ -23,7 +23,9 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	_ "github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/tarasglek/caddy-reverse-bin/internal/testapp"
 )
@@ -269,6 +271,120 @@ func TestIdleStop(t *testing.T) {
 	c.wg.Wait()
 	if alive(before) {
 		t.Fatalf("pid %s still exists after idle stop", before)
+	}
+}
+
+// idleApp is testApp answering the idle question with answer (see testapp;
+// "" is no file, so 404), provisioned. It returns the answer file, which a test may
+// rewrite, the module's Info logs, and Caddy's shutdown of it.
+func idleApp(t *testing.T, answer string, idleMS int) (c *ReverseBin, file string, logs *observer.ObservedLogs, shutdown func()) {
+	file = filepath.Join(t.TempDir(), "idle")
+	if answer != "" {
+		if err := os.WriteFile(file, []byte(answer), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c = testApp(t, "TEST_APP_IDLE="+file)
+	c.IdleTimeoutMS = idleMS
+	shutdown = provision(t, c)
+	core, logs := observer.New(zap.InfoLevel)
+	c.logger = zap.New(core)
+	return c, file, logs, shutdown
+}
+
+// asked returns the idle questions the app received, one "<host> <X-Leak>" each.
+func asked(file string) []string {
+	out, _ := os.ReadFile(file + ".log")
+	return strings.Fields(strings.ReplaceAll(string(out), " \n", "|\n"))
+}
+
+// retired waits up to d for every supervisor of c to retire.
+func retired(c *ReverseBin, d time.Duration) bool {
+	done := make(chan struct{})
+	go func() { c.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// TestIdleVeto verifies an app answering 409 to GET /.reverse-bin/idle stays
+// up across idle periods, with one Info line per deferred stop; that the
+// question carries the starting request's Host and none of its headers
+// (X-Leak); and that the app stops once it answers anything else.
+func TestIdleVeto(t *testing.T) {
+	c, answer, logs, _ := idleApp(t, "409", 100)
+	pid := use(t, c, "/pid")
+	time.Sleep(350 * time.Millisecond) // three idle periods
+	if again := get(c.ReverseProxyTo, "/pid"); again != pid {
+		t.Fatalf("pid %q then %q, want the busy app kept", pid, again)
+	}
+	if n := logs.FilterMessage("app busy: idle stop deferred").Len(); n < 3 || n > 4 {
+		t.Fatalf("%d deferral log lines in three idle periods, want one per period", n)
+	}
+	for _, q := range asked(answer) {
+		if q != "example.test|" {
+			t.Fatalf("idle question %q, want Host example.test and no X-Leak", q)
+		}
+	}
+	if err := os.WriteFile(answer, []byte("404"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !retired(c, 2*time.Second) || alive(pid) {
+		t.Fatalf("pid %s alive after the app stopped answering 409", pid)
+	}
+}
+
+// TestIdleStopUnlessBusy verifies everything but 409 stops the app at idle
+// expiry: 200, 404, no handler's file, a refused connection, and a question
+// that is never answered, the last within idle + busyTimeout + grace.
+func TestIdleStopUnlessBusy(t *testing.T) {
+	for _, answer := range []string{"200", "404", "", "refused", "hang"} {
+		c, file, _, _ := idleApp(t, answer, 100)
+		pid := use(t, c, "/pid")
+		if answer == "refused" {
+			get(c.ReverseProxyTo, "/close")
+		}
+		start := time.Now()
+		limit := 100*time.Millisecond + busyTimeout + stopGrace + time.Second
+		if !retired(c, limit) || alive(pid) {
+			t.Errorf("%q: pid %s alive %v after release, want stopped", answer, pid, time.Since(start))
+		}
+		if answer != "refused" && len(asked(file)) != 1 {
+			t.Errorf("%q: asked %d times, want once", answer, len(asked(file)))
+		}
+	}
+}
+
+// TestIdleNotAskedWhileHeld verifies an app is never asked while a request
+// holds it, even when the idle timer, armed by an earlier release, fires
+// after the new request took its hold but before it asked for the app; and
+// that it is asked once that request ends.
+func TestIdleNotAskedWhileHeld(t *testing.T) {
+	c, file, _, _ := idleApp(t, "404", 100)
+	pid := use(t, c, "/pid")
+	time.Sleep(50 * time.Millisecond) // half an idle period: its release armed the timer
+	s, err := c.hold(request(nil))
+	time.Sleep(400 * time.Millisecond) // the timer fires while held
+	if n := len(asked(file)); err != nil || n != 0 || !alive(pid) {
+		t.Fatalf("held app asked %d times (%v), alive=%v; want 0 and running", n, err, alive(pid))
+	}
+	c.release(s)
+	if !retired(c, 2*time.Second) || alive(pid) || len(asked(file)) != 1 {
+		t.Fatalf("after release: alive=%v, asked %d times; want stopped after one question", alive(pid), len(asked(file)))
+	}
+}
+
+// TestShutdownAsksNothing verifies Caddy's shutdown stops a busy app without
+// asking it.
+func TestShutdownAsksNothing(t *testing.T) {
+	c, file, _, shutdown := idleApp(t, "409", 0) // the default, five minutes: only shutdown stops it
+	pid := use(t, c, "/pid")
+	shutdown()
+	if alive(pid) || len(asked(file)) != 0 {
+		t.Fatalf("after shutdown: alive=%v, asked %d times; want stopped, never asked", alive(pid), len(asked(file)))
 	}
 }
 

@@ -29,6 +29,9 @@ import (
 //	GET /exit   -> answers, then exits
 //	GET /close  -> closes the listener, stays alive
 //	GET /ws     -> 101 Switching Protocols, then echoes bytes until closed
+//	GET /.reverse-bin/idle -> with TEST_APP_IDLE=<file>: appends "<host> <X-Leak>"
+//	               to <file>.log, then answers the status in <file> (404 if
+//	               missing), or never answers if <file> holds "hang"
 //
 // TEST_APP_IGNORE_TERM ignores SIGTERM. TEST_APP_HOLD=<socket> connects there
 // for life, so the test sees EOF when the process dies; TEST_APP_CHILD does
@@ -72,6 +75,24 @@ func Main() {
 		w.Header().Set("Location", "/unreachable")
 		w.WriteHeader(status)
 	})
+	if idle := os.Getenv("TEST_APP_IDLE"); idle != "" {
+		http.HandleFunc("/.reverse-bin/idle", func(w http.ResponseWriter, r *http.Request) {
+			f, err := os.OpenFile(idle+".log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			must(err)
+			fmt.Fprintf(f, "%s %s\n", r.Host, r.Header.Get("X-Leak"))
+			_ = f.Close()
+			answer, _ := os.ReadFile(idle)
+			if string(answer) == "hang" {
+				<-r.Context().Done()
+				return
+			}
+			status, err := strconv.Atoi(string(answer))
+			if err != nil {
+				status = http.StatusNotFound
+			}
+			w.WriteHeader(status)
+		})
+	}
 	http.HandleFunc("/unreachable", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
 	http.HandleFunc("/exit", func(w http.ResponseWriter, _ *http.Request) {
 		_ = l.Close()

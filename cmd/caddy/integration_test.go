@@ -156,6 +156,30 @@ func TestAppIdlesAfterResponse(t *testing.T) {
 	}
 }
 
+// TestBusyAppOutlivesIdle verifies, through a real Caddy, that an app
+// answering 409 to GET /.reverse-bin/idle outlives idle_timeout_ms, and stops
+// within an idle period once it answers 404.
+func TestBusyAppOutlivesIdle(t *testing.T) {
+	hold, dead := testapp.HoldListener(t)
+	answer := filepath.Join(t.TempDir(), "idle")
+	if err := os.WriteFile(answer, []byte("409"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := serve(t, fmt.Sprintf(static, os.Args[0], "TEST_APP_HOLD="+hold+" TEST_APP_IDLE="+answer, "idle_timeout_ms 100"))
+	if status, _ := get(t, base+"/pid", "a"); status != 200 {
+		t.Fatalf("status %d, want 200", status)
+	}
+	if err := dead(500 * time.Millisecond); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("busy app holder read = %v over five idle periods, want it alive", err)
+	}
+	if err := os.WriteFile(answer, []byte("404"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := dead(5 * time.Second); !errors.Is(err, io.EOF) {
+		t.Fatalf("app holder read = %v, want EOF from an idle stop once idle", err)
+	}
+}
+
 // TestDetector verifies a detector's App is run, and that a failing detector
 // answers 503 at once.
 func TestDetector(t *testing.T) {
